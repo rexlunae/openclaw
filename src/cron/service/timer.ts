@@ -644,6 +644,21 @@ export function stopTimer(state: CronServiceState) {
 }
 
 export function emit(state: CronServiceState, evt: CronEvent) {
+  // Suppress notifications for deleted jobs, except for the "removed" action itself.
+  // This prevents completion notifications from being sent for jobs that were
+  // deleted while still running.
+  // See: https://github.com/openclaw/openclaw/issues/18880
+  if (evt.action !== "removed" && state.deletedJobIds.has(evt.jobId)) {
+    state.deps.log.debug(
+      { jobId: evt.jobId, action: evt.action },
+      "cron: suppressing event for deleted job",
+    );
+    // Clean up the deleted job ID after suppressing the final event
+    if (evt.action === "finished") {
+      state.deletedJobIds.delete(evt.jobId);
+    }
+    return;
+  }
   try {
     state.deps.onEvent?.(evt);
   } catch {

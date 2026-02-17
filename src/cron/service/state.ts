@@ -91,6 +91,12 @@ export type CronServiceState = {
   warnedDisabled: boolean;
   storeLoadedAtMs: number | null;
   storeFileMtimeMs: number | null;
+  /**
+   * Set of job IDs that have been deleted while potentially still executing.
+   * Used to suppress completion notifications for deleted jobs.
+   * See: https://github.com/openclaw/openclaw/issues/18880
+   */
+  deletedJobIds: Set<string>;
 };
 
 export function createCronServiceState(deps: CronServiceDeps): CronServiceState {
@@ -103,6 +109,7 @@ export function createCronServiceState(deps: CronServiceDeps): CronServiceState 
     warnedDisabled: false,
     storeLoadedAtMs: null,
     storeFileMtimeMs: null,
+    deletedJobIds: new Set(),
   };
 }
 

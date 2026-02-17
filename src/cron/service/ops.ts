@@ -187,6 +187,10 @@ export async function remove(state: CronServiceState, id: string) {
     await persist(state);
     armTimer(state);
     if (removed) {
+      // Track deleted job ID to suppress any in-flight completion notifications.
+      // This prevents notifications from being sent for jobs deleted while running.
+      // See: https://github.com/openclaw/openclaw/issues/18880
+      state.deletedJobIds.add(id);
       emit(state, { jobId: id, action: "removed" });
     }
     return { ok: true, removed } as const;
