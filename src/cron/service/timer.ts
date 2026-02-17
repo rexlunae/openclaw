@@ -9,7 +9,7 @@ import {
   recomputeNextRunsForMaintenance,
   resolveJobPayloadTextForMain,
 } from "./jobs.js";
-import { locked } from "./locked.js";
+import { acquireJobLock, isJobLocked, locked } from "./locked.js";
 import type { CronEvent, CronServiceState } from "./state.js";
 import { ensureLoaded, persist } from "./store.js";
 
@@ -374,6 +374,12 @@ function isRunnableJob(params: {
   if (typeof job.state.runningAtMs === "number") {
     return false;
   }
+  // Also check if job execution lock is held to prevent race conditions
+  // between multiple paths trying to execute the same job simultaneously.
+  // See: https://github.com/openclaw/openclaw/issues/18875
+  if (isJobLocked(job.id)) {
+    return false;
+  }
   if (params.skipAtIfAlreadyRan && job.schedule.kind === "at" && job.state.lastStatus) {
     // Any terminal status (ok, error, skipped) means the job already ran at least once.
     // Don't re-fire it on restart — applyJobResult disables one-shot jobs, but guard
@@ -554,44 +560,66 @@ async function executeJobCore(
 /**
  * Execute a job. This version is used by the `run` command and other
  * places that need the full execution with state updates.
+ *
+ * Acquires a per-job mutex to prevent concurrent execution of the same job
+ * from multiple paths (timer, run command, missed jobs recovery).
+ * See: https://github.com/openclaw/openclaw/issues/18875
  */
 export async function executeJob(
   state: CronServiceState,
   job: CronJob,
   _nowMs: number,
   _opts: { forced: boolean },
-) {
+): Promise<{ executed: boolean }> {
   if (!job.state) {
     job.state = {};
   }
-  const startedAt = state.deps.nowMs();
-  job.state.runningAtMs = startedAt;
-  job.state.lastError = undefined;
-  emit(state, { jobId: job.id, action: "started", runAtMs: startedAt });
 
-  let coreResult: {
-    status: CronRunStatus;
-  } & CronRunOutcome &
-    CronRunTelemetry;
-  try {
-    coreResult = await executeJobCore(state, job);
-  } catch (err) {
-    coreResult = { status: "error", error: String(err) };
+  // Acquire per-job execution lock to prevent race conditions.
+  // If another execution is already in progress, skip this one.
+  const lock = acquireJobLock(job.id);
+  if (!lock) {
+    state.deps.log.debug(
+      { jobId: job.id, jobName: job.name },
+      "cron: skipping job execution - already running (mutex held)",
+    );
+    return { executed: false };
   }
 
-  const endedAt = state.deps.nowMs();
-  const shouldDelete = applyJobResult(state, job, {
-    status: coreResult.status,
-    error: coreResult.error,
-    startedAt,
-    endedAt,
-  });
+  try {
+    const startedAt = state.deps.nowMs();
+    job.state.runningAtMs = startedAt;
+    job.state.lastError = undefined;
+    emit(state, { jobId: job.id, action: "started", runAtMs: startedAt });
 
-  emitJobFinished(state, job, coreResult, startedAt);
+    let coreResult: {
+      status: CronRunStatus;
+    } & CronRunOutcome &
+      CronRunTelemetry;
+    try {
+      coreResult = await executeJobCore(state, job);
+    } catch (err) {
+      coreResult = { status: "error", error: String(err) };
+    }
 
-  if (shouldDelete && state.store) {
-    state.store.jobs = state.store.jobs.filter((j) => j.id !== job.id);
-    emit(state, { jobId: job.id, action: "removed" });
+    const endedAt = state.deps.nowMs();
+    const shouldDelete = applyJobResult(state, job, {
+      status: coreResult.status,
+      error: coreResult.error,
+      startedAt,
+      endedAt,
+    });
+
+    emitJobFinished(state, job, coreResult, startedAt);
+
+    if (shouldDelete && state.store) {
+      state.store.jobs = state.store.jobs.filter((j) => j.id !== job.id);
+      emit(state, { jobId: job.id, action: "removed" });
+    }
+
+    return { executed: true };
+  } finally {
+    lock.release();
   }
 }
 
